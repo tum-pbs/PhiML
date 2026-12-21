@@ -168,14 +168,14 @@ def find_neighbors_sparse(positions,
         #     to_id = b.scatter(to_id, offsets)  # ToDo either scatter (current) or gather (other viewpoint)
         #     offsets += ...
     elif pair_by == 'repeat-gather':
-        neighbor_partitions = b.cumsum(num_neighbors_by_direction, 0)
+        neighbor_partitions = b.cumsum(num_neighbors_by_direction, 0) - num_neighbors_by_direction  # number of candidates in previous directions
         small_index = b.repeat(linear_indices, num_potential_neighbors, 0, new_length=max_pair_count)
         all_directions = b.tile(b.range(neighbor_cells.shape[0]), [n])
         direction = b.repeat(all_directions, b.flatten(b.transpose(num_neighbors_by_direction, (1, 0))), 0, new_length=max_pair_count)
         nb_part_idx_in_cell = pair_indices - b.repeat(b.cumsum(num_potential_neighbors, 0) - num_potential_neighbors, num_potential_neighbors, 0, new_length=max_pair_count)
         neighbor_partitions = b.repeat(b.transpose(neighbor_partitions, (1, 0)), num_potential_neighbors, 0, new_length=max_pair_count)
         neighbor_cell = b.gather_by_component_indices(neighbor_cells, direction, small_index)
-        relative_particle_idx = nb_part_idx_in_cell - b.batched_gather_1d(neighbor_partitions, direction[:, None] - 1)[:, 0]
+        relative_particle_idx = nb_part_idx_in_cell - b.batched_gather_1d(neighbor_partitions, direction[:, None])[:, 0]
         to_idx = structure.get_first_element_by_cell(neighbor_cell) + relative_particle_idx
     else:
         raise ValueError(pair_by)
@@ -226,11 +226,14 @@ def build_hash_grid(positions,
         b_ = choose_backend(min_cell_size, *domain)
     min_cell_size = b_.as_tensor(min_cell_size)
     domain_size = b_.maximum(domain[1] - domain[0], min_cell_size)
-    resolution = b_.maximum(1, b_.cast(b_.ceil(domain_size / min_cell_size), index_dtype))
-    resolution_f = b_.to_float(resolution)
+    if any(periodic):  # cells must fill the domain exactly, else particles across the boundary can be two cells apart
+        domain_size = domain[1] - domain[0]
+        resolution = b_.maximum(1, b_.cast(b_.floor(domain_size / min_cell_size), index_dtype))
+        cell_size = domain_size / b_.to_float(resolution)
+    else:
+        resolution = b_.maximum(1, b_.cast(b_.ceil(domain_size / min_cell_size), index_dtype))
+        cell_size = min_cell_size * b_.ones(b_.staticshape(resolution), b_.dtype(min_cell_size))
     cell_count = b_.prod(resolution)
-    extent = min_cell_size * resolution_f
-    cell_size = extent / resolution_f
     cell_indices = b.cast((positions - b.to_float(domain[0])) / b.to_float(cell_size), index_dtype)
     cell_indices = b.minimum(cell_indices, b.cast(resolution-1, index_dtype))
     cell_ids = b.ravel_multi_index(cell_indices, resolution)
@@ -244,6 +247,9 @@ def build_hash_grid(positions,
     if any(periodic):
         assert all(periodic), f"Only fully periodic or fully non-periodic boundaries currently supported"
         neighbor_ids = b.ravel_multi_index(cell_indices + neighbor_offsets, resolution, mode='periodic')
+        # --- with fewer than 3 cells along an axis, multiple offsets point to the same cell ---
+        duplicate = ((neighbor_offsets == -1) & (resolution < 3)) | ((neighbor_offsets == 1) & (resolution < 2))
+        neighbor_ids = b.where(b.any(duplicate, -1), -1, neighbor_ids)
     else:
         neighbor_ids = b.ravel_multi_index(cell_indices + neighbor_offsets, resolution, mode=-1)
     return cell_ids, perm, neighbor_ids, cell_size, CellArray(b, idx_by_cell, occupancy)

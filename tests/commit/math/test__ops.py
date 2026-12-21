@@ -1239,6 +1239,17 @@ class TestOps(TestCase):
                 diff = math.pairwise_differences(points, 0.1, format=format, domain=(0, 1), periodic=True, method=method)
                 math.assert_close([[0, 0.01], [0.01, 0]], math.norm(diff))
 
+    def test_pairwise_differences_sparse_vs_dense(self):
+        for b in BACKENDS:
+            with b:
+                for dims, max_distance in [('x', .15), ('x,y', .15), ('x,y', .45), ('x,y', .8), ('x,y,z', .3)]:
+                    points = math.random_uniform(instance(points=40), channel(vector=dims))
+                    domain = math.zeros(channel(points)), math.ones(channel(points))
+                    for periodic in [False, True]:
+                        dense = math.pairwise_differences(points, max_distance, format='dense', domain=domain, periodic=periodic, default=0)
+                        sparse = math.pairwise_differences(points, max_distance, format='coo', domain=domain, periodic=periodic, method='sparse')
+                        math.assert_close(dense, math.dense(sparse), abs_tolerance=1e-5)
+
     def test_svd(self):
         for b in BACKENDS:
             with b:
