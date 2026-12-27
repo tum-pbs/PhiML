@@ -268,3 +268,18 @@ class TestOptimize(TestCase):
                     grad = math.gradient(solve_system, 'k', get_output=False)(k)
                     print(f"Backprop: {grad:.5f}")
                     math.assert_close(fd_grad, grad, abs_tolerance=1e-3, msg=backend.name)
+
+    def test_cluster_preconditioner_rank_deficient_periodic(self):
+        for backend in BACKENDS:
+            with backend:
+                for size in (8, 32):
+                    laplace = math.jit_compile_linear(partial(math.laplace, padding=extrapolation.PERIODIC))
+                    rng = numpy.random.default_rng(42)
+                    rhs_np = rng.normal(size=(size, size)).astype(numpy.float32)
+                    rhs_np -= rhs_np.mean()
+                    y = tensor(rhs_np, spatial('x,y'))
+                    x0 = math.zeros_like(y)
+                    solve = Solve('CG', 1e-5, 1e-5, x0=x0, preconditioner='cluster')
+                    x = math.solve_linear(laplace, y, solve)
+                    math.assert_close(laplace(x), y, abs_tolerance=1e-4, msg=f"{backend.name} {size}x{size}")
+                    math.assert_close(math.mean(x), 0, abs_tolerance=1e-4, msg=f"{backend.name} {size}x{size}")

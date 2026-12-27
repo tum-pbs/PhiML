@@ -912,7 +912,7 @@ def compute_preconditioner(method: str, matrix: Tensor, rank_deficiency: Union[i
         native_upper = convert(native_upper, b)
         return IncompleteLU(native_lower, True, native_upper, False, rank_deficiency=rank_deficiency.numpy(), source=f"iter={iterations}")  # ToDo rank deficiency
     elif method == 'cluster':
-        return explicit_coarse(matrix, target_backend)
+        return explicit_coarse(matrix, target_backend, rank_deficiency=rank_deficiency)
     elif method is None:
         return None
     raise NotImplementedError
@@ -981,7 +981,8 @@ def factor_ilu(matrix: Tensor, iterations: int, safe=False):
 def explicit_coarse(matrix: Tensor,
                     target_backend: Backend,
                     cluster_count=3 ** 6,
-                    cluster_hint=None):
+                    cluster_hint=None,
+                    rank_deficiency: Union[int, Tensor] = 0):
     b0 = matrix.default_backend
     cols = dual(matrix).volume
     # --- cluster entries ---
@@ -1005,6 +1006,21 @@ def explicit_coarse(matrix: Tensor,
         matrix = matrix.decompress()
     if isinstance(matrix, SparseCoordinateTensor):
         ind_batch, channels, indices, values, shape = matrix._native_coo_components(dual, matrix=True)
+        if rank_deficiency is not None and (wrap(rank_deficiency) > 0).any:
+            # --- Match the Lagrange-multiplier row/column added by _matrix_solve_forward ---
+            n_rows, n_cols = shape
+            idx_b = choose_backend(indices, values)
+            i = idx_b.range(n_cols, dtype=idx_b.dtype(indices))
+            j = n_cols + idx_b.zeros((n_cols,), dtype=idx_b.dtype(indices))
+            new_col = idx_b.stack([i, j], -1)[None, :, :]
+            new_row = idx_b.stack([j, i], -1)[None, :, :]
+            indices = idx_b.concat([indices, new_col, new_row], 1)
+            values = idx_b.pad(values, [(0, 0), (0, 2 * n_cols), (0, 0)], constant_values=1)
+            shape = (n_rows + 1, n_cols + 1)
+            cl_b = choose_backend(clusters)
+            lagrange_cluster = cl_b.zeros((cl_b.staticshape(clusters)[0], 1), dtype=cl_b.dtype(clusters)) + cluster_count
+            clusters = cl_b.concat([clusters, lagrange_cluster], -1)
+            cluster_count += 1
         return coarse_explicit_preconditioner_coo(target_backend, indices, values, shape, clusters, cluster_count)
     else:  # dense matrix
         raise NotImplementedError
