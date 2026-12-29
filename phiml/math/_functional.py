@@ -20,10 +20,18 @@ from .magic import PhiTreeNode, Shapable
 from ..backend import Backend
 from ..backend._backend import get_spatial_derivative_order, functional_derivative_evaluation, ML_LOGGER
 from ..backend._buffer import set_buffer_config, get_buffer_config, get_required_buffer_sizes, wasted_memory
-from ..backend._dtype import FLOAT64
+from ..backend._dtype import FLOAT64, to_numpy_dtype
 
 X = TypeVar('X')
 Y = TypeVar('Y')
+
+
+def _traced_aux_equal(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]]) -> bool:
+    if a is b:
+        return True
+    if (a is None) != (b is None):
+        return False
+    return a['indices'] == b['indices'] and specs_equal(a['specs'], b['specs'])
 
 
 class SignatureKey:
@@ -63,7 +71,14 @@ class SignatureKey:
             cond_equal = cond_equal.all
         # shapes need not be compared because they are included in specs
         specs = specs_equal(self.specs, other.specs)
-        return self.tree == other.tree and specs and self.backend == other.backend and self.spatial_derivative_order == other.spatial_derivative_order and cond_equal
+        return (
+            self.tree == other.tree
+            and specs
+            and self.backend == other.backend
+            and self.spatial_derivative_order == other.spatial_derivative_order
+            and cond_equal
+            and _traced_aux_equal(self.traced_aux, other.traced_aux)
+        )
 
     def __hash__(self):
         return hash(self.shapes) + hash(self.backend)
@@ -74,7 +89,13 @@ class SignatureKey:
             cond_equal = self.auxiliary_kwargs == other.auxiliary_kwargs
         if isinstance(cond_equal, Tensor):
             cond_equal = cond_equal.all
-        return self.tree == other.tree and all(s1.names == s2.names for s1, s2 in zip(self.shapes, other.shapes)) and self.backend == other.backend and cond_equal
+        return (
+            self.tree == other.tree
+            and all(s1.names == s2.names for s1, s2 in zip(self.shapes, other.shapes))
+            and self.backend == other.backend
+            and cond_equal
+            and _traced_aux_equal(self.traced_aux, other.traced_aux)
+        )
 
     def extrapolate(self, rec_in: 'SignatureKey', new_in: 'SignatureKey') -> 'SignatureKey':
         assert self.source_function is not None, "extrapolate() must be called on output keys"
@@ -158,6 +179,31 @@ def key_from_args(args: tuple,
         grad_aux_indices = [i for i, n in enumerate(aux_natives) if isinstance(n, Tensor) and n.requires_grad]
         natives += tuple(aux_natives[i] for i in grad_aux_indices)
         traced_aux = {'indices': grad_aux_indices, 'shapes': aux_shapes, 'specs': aux_specs}
+    elif use == 'gradient' and backend.name == 'jax' and detached_aux_kwargs:
+        aux_tree, aux_tensors = disassemble_tree(detached_aux_kwargs, cache=cache, attr_type=variable_attributes)
+        aux_natives, aux_shapes, aux_specs = disassemble_tensors(aux_tensors, expand=False)
+        from jax.core import Tracer
+        traced_aux_indices = [i for i, n in enumerate(aux_natives) if isinstance(n, Tracer)]
+        if traced_aux_indices:
+            natives += tuple(aux_natives[i] for i in traced_aux_indices)
+            traced_aux_set = set(traced_aux_indices)
+            clean_aux_natives = tuple(None if i in traced_aux_set else n for i, n in enumerate(aux_natives))
+            placeholder_natives = [
+                np.broadcast_to(np.zeros((), dtype=to_numpy_dtype(backend.dtype(n))), backend.staticshape(n))
+                if i in traced_aux_set else n
+                for i, n in enumerate(aux_natives)
+            ]
+            placeholder_tensors = assemble_tensors(placeholder_natives, aux_specs)
+            detached_aux_kwargs = assemble_tree(aux_tree, placeholder_tensors, attr_type=variable_attributes)
+            traced_aux = {
+                'indices': traced_aux_indices,
+                'tree': aux_tree,
+                'natives': clean_aux_natives,
+                'shapes': aux_shapes,
+                'specs': aux_specs,
+            }
+        else:
+            traced_aux = None
     else:
         traced_aux = None
     key = SignatureKey(None, tree, shapes, specs, backend, tracing, detached_aux_kwargs, traced_aux=traced_aux)
@@ -921,11 +967,27 @@ class CustomGradientFunction:
         self.recorded_mappings: Dict[SignatureKey, SignatureKey] = {}
 
     def _trace(self, in_key: SignatureKey):
-        def forward_native(*natives):
-            in_tensors = assemble_tensors(natives, in_key.specs)
+        def _unpack_inputs(natives):
+            if in_key.traced_aux:
+                indices = in_key.traced_aux['indices']
+                primary_natives = natives[:-len(indices)]
+                traced_aux_natives = natives[-len(indices):]
+                aux_natives = list(in_key.traced_aux['natives'])
+                for i, n in zip(indices, traced_aux_natives):
+                    aux_natives[i] = n
+                aux_tensors = assemble_tensors(aux_natives, in_key.traced_aux['specs'])
+                aux_kwargs = assemble_tree(in_key.traced_aux['tree'], aux_tensors, attr_type=variable_attributes)
+            else:
+                primary_natives = natives
+                aux_kwargs = in_key.auxiliary_kwargs
+            in_tensors = assemble_tensors(primary_natives, in_key.specs)
             kwargs = assemble_tree(in_key.tree, in_tensors, attr_type=variable_attributes)
+            return kwargs, aux_kwargs
+
+        def forward_native(*natives):
+            kwargs, aux_kwargs = _unpack_inputs(natives)
             ML_LOGGER.debug(f"Running forward pass of custom op {forward_native.__name__} given args {tuple(kwargs.keys())} containing {len(natives)} native tensors")
-            result = self.f(**kwargs, **in_key.auxiliary_kwargs)  # Tensor or tuple/list of Tensors
+            result = self.f(**kwargs, **aux_kwargs)  # Tensor or tuple/list of Tensors
             nest, out_tensors = disassemble_tree(result, cache=True, attr_type=variable_attributes)
             result_natives, result_shapes, specs = disassemble_tensors(out_tensors, expand=True)
             self.recorded_mappings[in_key] = SignatureKey(forward_native, nest, result_shapes, specs, in_key.backend, in_key.tracing)
@@ -935,18 +997,24 @@ class CustomGradientFunction:
             ML_LOGGER.debug(f"Running backward pass of custom op {backward_native.__name__}")
             out_key = self.recorded_mappings[in_key]
             # del self.recorded_mappings[in_key]  # this may be required multiple times
-            x_tensors = assemble_tensors(x_natives, in_key.specs)
+            kwargs, aux_kwargs = _unpack_inputs(x_natives)
+            if aux_kwargs:
+                kwargs = {**kwargs, **aux_kwargs}
             y_tensors = assemble_tensors(y_natives, out_key.specs)
             dy_tensors = assemble_tensors(dy_natives, out_key.specs)
-            kwargs = assemble_tree(in_key.tree, x_tensors, attr_type=variable_attributes)
-            if in_key.auxiliary_kwargs:
-                kwargs = {**kwargs, **in_key.auxiliary_kwargs}
             y = assemble_tree(out_key.tree, y_tensors, attr_type=variable_attributes)
             dy = assemble_tree(out_key.tree, dy_tensors, attr_type=variable_attributes)
             result = self.gradient(kwargs, y, dy)
             assert isinstance(result, dict) and all(key in kwargs for key in result.keys()), f"gradient function must return a dict containing only parameter names of the forward function. Forward '{f_name(self.f)}' has arguments {kwargs}."
             full_result = tuple(result.get(name, None) for name in in_key.tree.keys())
             result_natives = self.grad_natives(full_result, tuple(in_key.tree.values()), list(in_key.specs))
+            if in_key.traced_aux:
+                traced_aux_natives = x_natives[-len(in_key.traced_aux['indices']):]
+                for n in traced_aux_natives:
+                    if in_key.backend.dtype(n).kind in (float, complex):
+                        result_natives.append(in_key.backend.zeros_like(n))
+                    else:
+                        result_natives.append(None)
             ML_LOGGER.debug(f"Backward pass of custom op {backward_native.__name__} returned gradients for {tuple(result.keys())} out of {tuple(in_key.tree.keys())} containing {len(result_natives)} native tensors")
             return result_natives
 

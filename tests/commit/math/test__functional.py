@@ -350,3 +350,40 @@ class TestFunctional(TestCase):
                         return math.l2_loss(x)
 
                     math.assert_close(2916, math.gradient(loss, 'a', get_output=False)(tensor(3.)))
+
+    def test_custom_gradient_jax_traced_aux_args(self):
+        for backend in BACKENDS:
+            if backend.name != 'jax':
+                continue
+            import jax
+            import jax.numpy as jnp
+
+            with backend:
+                def fwd(x, aux_f, aux_i):
+                    return x * 3.0 + aux_f * 0.0 + math.to_float(aux_i) * 0.0
+
+                def bwd(_inputs, _y, dy):
+                    return {'x': dy * 3.0}
+
+                fn = math.custom_gradient(fwd, bwd, auxiliary_args='aux_f,aux_i')
+
+                def loss_concrete(a):
+                    x = tensor(jnp.ones((4,), jnp.float32) * a, spatial('x'))
+                    aux_f = wrap(jax.numpy.zeros((4,), dtype=jnp.float32), spatial('x'))
+                    return jnp.sum(fn(x, aux_f=aux_f, aux_i=wrap(2)).native('x'))
+
+                def loss_scan(a):
+                    def step(carry, _):
+                        x = tensor(carry + a, spatial('x'))
+                        aux_f = tensor(carry, spatial('x'))
+                        aux_i = tensor(jnp.array(2, dtype=jnp.int32))
+                        return fn(x, aux_f=aux_f, aux_i=aux_i).native('x'), None
+
+                    end, _ = jax.lax.scan(step, jnp.zeros((4,), jnp.float32), None, length=2)
+                    return jnp.sum(end)
+
+                with jax.checking_leaks():
+                    g_concrete = jax.grad(loss_concrete)(1.0)
+                    g_scan = jax.grad(loss_scan)(1.0)
+                math.assert_close(12.0, float(g_concrete), abs_tolerance=1e-5)
+                math.assert_close(48.0, float(g_scan), abs_tolerance=1e-5)
