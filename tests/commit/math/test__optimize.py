@@ -268,3 +268,47 @@ class TestOptimize(TestCase):
                     grad = math.gradient(solve_system, 'k', get_output=False)(k)
                     print(f"Backprop: {grad:.5f}")
                     math.assert_close(fd_grad, grad, abs_tolerance=1e-3, msg=backend.name)
+
+    def test_solve_linear_grad_jax_scan_with_x0_carry(self):
+        for backend in BACKENDS:
+            if backend.name != 'jax':
+                continue
+            import jax
+            import jax.numpy as jnp
+
+            with backend:
+                laplace_periodic = math.jit_compile_linear(partial(math.laplace, padding=extrapolation.PERIODIC))
+                laplace_zero_free = partial(math.laplace, padding=extrapolation.ZERO)
+                rhs_periodic = numpy.sin(numpy.arange(64, dtype=numpy.float32).reshape(8, 8))
+                rhs_periodic -= rhs_periodic.mean()
+                rhs_dirichlet = numpy.ones((8, 8), dtype=numpy.float32)
+
+                def loss_matrix(scale, use_x0):
+                    def step(p_vals, _):
+                        p_prev = tensor(p_vals, spatial('x,y'))
+                        y = tensor(jnp.asarray(rhs_periodic) * scale, spatial('x,y'))
+                        x0 = p_prev if use_x0 else math.zeros(spatial(x=8, y=8))
+                        p = math.solve_linear(laplace_periodic, y, Solve('CG', 1e-5, 1e-5, x0=x0, rank_deficiency=1))
+                        return p.native('x,y'), None
+
+                    p_final, _ = jax.lax.scan(step, jnp.zeros((8, 8), jnp.float32), None, length=3)
+                    return jnp.sum(p_final ** 2)
+
+                def loss_free_coupled(scale, use_x0):
+                    def step(p_vals, _):
+                        p_prev = tensor(p_vals, spatial('x,y'))
+                        y = tensor(jnp.asarray(rhs_dirichlet) * scale + 0.1 * p_vals, spatial('x,y'))
+                        x0 = p_prev if use_x0 else math.zeros(spatial(x=8, y=8))
+                        p = math.solve_linear(laplace_zero_free, y, Solve('CG', 1e-5, 1e-5, x0=x0))
+                        return p.native('x,y'), None
+
+                    p_final, _ = jax.lax.scan(step, jnp.zeros((8, 8), jnp.float32), None, length=3)
+                    return jnp.sum(p_final ** 2)
+
+                with jax.checking_leaks():
+                    g_mat_false = jax.grad(loss_matrix)(1.0, False)
+                    g_mat_true = jax.grad(loss_matrix)(1.0, True)
+                    g_free_false = jax.grad(loss_free_coupled)(1.0, False)
+                    g_free_true = jax.grad(loss_free_coupled)(1.0, True)
+                numpy.testing.assert_allclose(g_mat_true, g_mat_false, rtol=1e-4, atol=1e-4)
+                numpy.testing.assert_allclose(g_free_true, g_free_false, rtol=1e-3, atol=1e-3)
